@@ -1,0 +1,508 @@
+# cigen config for mastodon/mastodon's push CI: the nine workflows that run on a push to main (Ruby tests, migrations,
+# JS tests, four linters, formatting, i18n) as one workflow with one planner and one gate, plus bundler-audit on its
+# weekly schedule. CodeQL, Chromatic (needs a secret), image builds and the bots are left out, as in the baseline.
+provider: github
+
+input_groups:
+  # Everything the Rails app and its precompiled assets can depend on. Generous on purpose: Rails boots app/, config/
+  # and lib/ for any task, and the assets come from app/javascript and public/.
+  rails_app:
+    - 'app/**'
+    - 'config/**'
+    - 'lib/**'
+    - 'db/**'
+    - 'bin/**'
+    - 'public/**'
+    - 'vendor/**'
+    - 'streaming/**'
+    - '/Gemfile'
+    - '/Rakefile'
+    - '/config.ru'
+    - '/.env.test'
+    - '/.env.production.sample'
+    - '/.browserslistrc'
+    - '/vite.config.mts'
+    - '/tsconfig.json'
+  rspec: ['@rails_app', 'spec/**', '/.rspec', '/.simplecov', '/log/**']
+  js_sources:
+    - '*.js'
+    - '*.jsx'
+    - '*.ts'
+    - '*.tsx'
+    - '*.mjs'
+    - '*.cjs'
+    - '*.mts'
+    - '*.cts'
+    - '*.snap'
+    - 'app/javascript/**'
+    - 'streaming/**'
+    - 'config/vite/**'
+    - '/tsconfig.json'
+    - '/.browserslistrc'
+  ruby_sources:
+    ['*.rb', '*.rake', '/Gemfile', '/Rakefile', '/config.ru', 'bin/**']
+  rubocop_config: ['.rubocop*.yml', '.rubocop/**']
+
+# Services the module doesn't offer, defined once: the search engines, and Redis on its default port with no REDIS_*
+# variables for the main test job (its parallel workers each take their own Redis database, which a REDIS_URL would
+# override, and the Redis configuration specs assert the defaults).
+services:
+  redis_default_port:
+    image: redis:7-alpine
+    options: >-
+      --health-cmd "redis-cli ping"
+      --health-interval 10ms
+      --health-timeout 3s
+      --health-retries 50
+    ports: ['6379:6379']
+  elasticsearch7:
+    image: docker.elastic.co/elasticsearch/elasticsearch:7.17.29
+    environment:
+      { discovery.type: single-node, xpack.security.enabled: 'false' }
+    options: &search_health >-
+      --health-cmd "curl http://localhost:9200/_cluster/health"
+      --health-interval 2s
+      --health-timeout 3s
+      --health-retries 50
+    ports: ['9200:9200']
+  elasticsearch8:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.19.23
+    environment:
+      { discovery.type: single-node, xpack.security.enabled: 'false' }
+    options: *search_health
+    ports: ['9200:9200']
+  opensearch2:
+    image: opensearchproject/opensearch:2
+    environment:
+      {
+        discovery.type: single-node,
+        DISABLE_INSTALL_DEMO_CONFIG: 'true',
+        DISABLE_SECURITY_PLUGIN: 'true',
+      }
+    options: *search_health
+    ports: ['9200:9200']
+
+commands:
+  # System packages the gems compile against (idn-ruby, ruby-vips, the PAM gem), before `bundle install`.
+  apt_deps:
+    parameters:
+      extra: { type: string, default: '' }
+    steps:
+      - name: Install system dependencies
+        run: |
+          printf "https://archive.ubuntu.com/ubuntu/\tpriority:1\nhttps://security.ubuntu.com/ubuntu/\tpriority:2\nhttp://azure.archive.ubuntu.com/ubuntu/\tpriority:3\n" | sudo tee /etc/apt/apt-mirrors.txt
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libidn11-dev libvips42 libheif-plugin-aomdec libheif-plugin-libde265 << parameters.extra >>
+  download_assets:
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { path: './', name: '${{ github.sha }}' }
+      - run: tar xvzf artifacts.tar.gz
+  load_schema:
+    steps:
+      - name: Load database schema
+        run: './bin/rails db:create db:schema:load db:seed'
+
+workflows:
+  ci:
+    skip: planner
+    github:
+      name: CI
+      on:
+        push: { branches: ['main', 'stable-*', 'test-me-cigen'] } # test-me-cigen: the trial branch
+        pull_request: {}
+        merge_group: {}
+      env: { BUNDLE_CLEAN: 'true', BUNDLE_FROZEN: 'true' }
+      concurrency:
+        group: ${{ github.workflow }}-${{ github.ref }}
+        cancel-in-progress: true
+    jobs:
+      # Precompiles the assets the Ruby test jobs download. They're handed over as an artifact named by the commit,
+      # so build runs whenever a test job runs (the planner does that) and the test jobs hash build's inputs.
+      build:
+        image: ubuntu-26.04
+        inputs: ['@rails_app']
+        modules:
+          - ruby: { with: [production] }
+          - node: { install: false }
+        env: { RAILS_ENV: production, SECRET_KEY_BASE_DUMMY: '1' }
+        github: { name: build (production), timeout-minutes: 15 }
+        steps:
+          - apt_deps
+          - modules: all
+          - name: Install all production yarn packages
+            run: yarn workspaces focus --production
+          - name: Cache assets from compilation
+            uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+            with:
+              path: |
+                public/assets
+                public/packs
+                public/packs-test
+                tmp/cache/vite
+              key: assets-${{ github.head_ref || github.ref_name }}-${{ github.sha }}
+              restore-keys: |
+                assets-${{ github.head_ref || github.ref_name }}-${{ github.sha }}
+                assets-${{ github.head_ref || github.ref_name }}
+                assets-main
+                assets
+          - name: Precompile assets
+            run: bin/rails assets:precompile
+          - name: Archive asset artifacts
+            run: tar --exclude={"*.br","*.gz"} -zcf artifacts.tar.gz public/assets public/packs*
+          - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+            with:
+              {
+                path: ./artifacts.tar.gz,
+                name: '${{ github.sha }}',
+                retention-days: 0,
+              }
+
+      test:
+        image: ubuntu-26.04
+        needs: build
+        inputs: ['@rspec']
+        # database_url: false keeps flatware's per-worker databases (mastodon_test1, _test2...): a DATABASE_URL would
+        # override database.yml's name for every worker. The app reaches Postgres through libpq's PGHOST/PGPORT, with
+        # its own DB_USER/DB_PASS (database.yml passes an explicit password), and Redis at localhost:6379.
+        services: [redis_default_port]
+        modules:
+          - services: { postgres: '14-alpine', database_url: false }
+          - ruby: { with: [pam_authentication, test] }
+        env:
+          DB_USER: postgres
+          DB_PASS: postgres
+          COVERAGE: 'true'
+          RAILS_ENV: test
+          ALLOW_NOPAM: 'true'
+          PAM_ENABLED: 'true'
+          PAM_DEFAULT_SERVICE: pam_test
+          PAM_CONTROLLED_SERVICE: pam_test_controlled
+          OIDC_ENABLED: 'true'
+          OIDC_SCOPE: read
+          SAML_ENABLED: 'true'
+          CAS_ENABLED: 'true'
+          GITHUB_RSPEC: ${{ github.event.pull_request && 'true' }}
+        github: { name: test (.ruby-version), timeout-minutes: 60 }
+        steps:
+          - download_assets
+          - apt_deps: { extra: ffmpeg libpam-dev }
+          - modules: all
+          - name: Load database schema
+            run: |
+              bin/rails db:setup
+              bin/flatware fan bin/rails db:test:prepare
+          - name: Cache RSpec persistence file
+            uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+            with:
+              path: tmp/rspec/examples.txt
+              key: rspec-persistence-${{ github.head_ref || github.ref_name }}-${{ github.sha }}
+              restore-keys: |
+                rspec-persistence-${{ github.head_ref || github.ref_name }}-${{ github.sha }}
+                rspec-persistence-${{ github.head_ref || github.ref_name }}
+                rspec-persistence-main
+                rspec-persistence
+          - run: bin/flatware rspec
+
+      test-e2e:
+        image: ubuntu-26.04
+        needs: build
+        inputs: ['@rspec']
+        modules:
+          - services: { postgres: '14-alpine', redis: '7-alpine' }
+          - ruby: { with: [test] }
+          - node
+          - playwright: { browsers: [chromium] }
+        env:
+          {
+            RAILS_ENV: test,
+            LOCAL_DOMAIN: 'localhost:3000',
+            LOCAL_HTTPS: 'false',
+          }
+        github:
+          { name: End to End testing (.ruby-version), timeout-minutes: 30 }
+        steps:
+          - download_assets
+          - apt_deps: { extra: ffmpeg }
+          - modules: all
+          - load_schema
+          - run: bin/rspec spec/system --tag streaming --tag js
+          - name: Archive logs
+            uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+            if: failure()
+            with: { name: e2e-logs, path: log/ }
+          - name: Archive test screenshots
+            uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+            if: failure()
+            with: { name: e2e-screenshots, path: tmp/capybara/ }
+
+      test-search:
+        image: ubuntu-26.04
+        needs: build
+        inputs: ['@rspec']
+        matrix:
+          search: [elasticsearch7, elasticsearch8, opensearch2]
+        services: ['${{ matrix.search }}']
+        modules:
+          - services: { postgres: '14-alpine', redis: '7-alpine' }
+          - ruby: { with: [test] }
+          - node
+        env:
+          {
+            RAILS_ENV: test,
+            ES_ENABLED: 'true',
+            ES_HOST: localhost,
+            ES_PORT: '9200',
+          }
+        github:
+          {
+            name: 'Elastic Search integration testing (${{ matrix.search }})',
+            timeout-minutes: 30,
+          }
+        steps:
+          - download_assets
+          - apt_deps: { extra: ffmpeg }
+          - modules: all
+          - load_schema
+          - run: bin/rspec --tag search
+          - name: Archive logs
+            uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+            if: failure()
+            with: { name: test-search-logs, path: log/ }
+
+      # Ruby a migration or `rails db:*` can load (models, services and the rest of app/, config/, lib/, db/), plus
+      # config YAML. Leaves out spec/, app/javascript and the views.
+      test-migrations:
+        image: ubuntu-26.04
+        inputs:
+          [
+            'app/**/*.rb',
+            'config/**',
+            'lib/**',
+            'db/**',
+            'bin/**',
+            '/Gemfile',
+            '/Rakefile',
+            '/.env.test',
+          ]
+        matrix:
+          postgres: ['14-alpine', '15-alpine', '16-alpine', '17-alpine']
+        modules:
+          - services:
+              {
+                postgres:
+                  {
+                    version: '${{ matrix.postgres }}',
+                    name: 'postgres_${{ matrix.postgres }}',
+                  },
+                redis: '7-alpine',
+                database_url: false,
+              }
+          - ruby: { without: [development, production] }
+        env:
+          {
+            DB_USER: postgres,
+            DB_PASS: postgres,
+            RAILS_ENV: test,
+            BUNDLE_JOBS: '3',
+            BUNDLE_RETRY: '3',
+          }
+        github:
+          {
+            name: 'test (postgres ${{ matrix.postgres }})',
+            timeout-minutes: 15,
+          }
+        steps:
+          - apt_deps
+          - modules: all
+          - name: Ensure no errors with `db:prepare`
+            run: |
+              bin/rails db:drop
+              bin/rails db:prepare
+              bin/rails db:migrate
+          - name: Ensure no errors with `db:prepare` and SKIP_POST_DEPLOYMENT_MIGRATIONS
+            run: |
+              bin/rails db:drop
+              SKIP_POST_DEPLOYMENT_MIGRATIONS=true bin/rails db:prepare
+              bin/rails db:migrate
+          - name: Test "one step migration" flow
+            run: |
+              bin/rails db:drop
+              bin/rails db:create
+              bin/rails tests:migrations:prepare_database
+              bin/rails db:migrate
+              bin/rails tests:migrations:check_database
+          - name: Test "two step migration" flow
+            run: |
+              bin/rails db:drop
+              bin/rails db:create
+              SKIP_POST_DEPLOYMENT_MIGRATIONS=true bin/rails tests:migrations:prepare_database
+
+              # Migrate up to v4.7.0 breakpoint
+              bin/rails db:migrate VERSION=20260812154114
+
+              # Migrate the rest
+              SKIP_POST_DEPLOYMENT_MIGRATIONS=true bin/rails db:migrate
+              bin/rails db:migrate
+              bin/rails tests:migrations:check_database
+
+      # vitest: the JS sources and what they import (JSON, images, CSS), and the vitest config.
+      test-js:
+        image: ubuntu-26.04
+        modules: [node]
+        inputs: ['@js_sources', '/vitest.config.mts']
+        github: { name: JavaScript testing, timeout-minutes: 15 }
+        steps:
+          - run: yarn test:js
+
+      # eslint over every JS/TS file, and tsc (which reads the JSON, CSS modules and .d.ts they import).
+      lint-js:
+        image: ubuntu-26.04
+        modules: [node]
+        inputs:
+          [
+            '@js_sources',
+            '/eslint.config.mjs',
+            '.storybook/**',
+            '*.json',
+            '*.d.ts',
+          ]
+        github: { name: JavaScript linting, timeout-minutes: 15 }
+        steps:
+          - parallel:
+              - name: JS Linting
+                run: yarn workspaces foreach --all --parallel run lint:js --max-warnings 0
+              - name: Typecheck
+                run: yarn typecheck
+
+      lint-css:
+        image: ubuntu-26.04
+        modules: [node]
+        inputs:
+          [
+            '*.css',
+            '*.scss',
+            '/stylelint.config.js',
+            '/.browserslistrc',
+            '/.gitignore',
+          ]
+        github: { name: CSS linting, timeout-minutes: 15 }
+        steps:
+          - name: Stylelint
+            run: yarn lint:css --custom-formatter @csstools/stylelint-formatter-github
+
+      lint-haml:
+        image: ubuntu-26.04
+        modules: [{ ruby: { only: [development] } }]
+        inputs: ['*.haml', '.haml-lint*.yml', '@rubocop_config', '/Gemfile']
+        github: { name: Haml linting, timeout-minutes: 15 }
+        steps:
+          - name: Run haml-lint
+            run: bin/haml-lint --reporter github
+
+      # rubocop (Ruby files) and brakeman (scans app/ including views, config/, lib/).
+      lint-ruby:
+        image: ubuntu-26.04
+        modules: [{ ruby: { only: [development] } }]
+        inputs:
+          [
+            '@ruby_sources',
+            '@rubocop_config',
+            'app/**',
+            'config/**',
+            'lib/**',
+            'db/**',
+            'spec/**',
+            '*.gemspec',
+            '*.jbuilder',
+          ]
+        github: { name: Ruby linting, timeout-minutes: 15 }
+        steps:
+          - parallel:
+              - name: Run rubocop
+                run: bin/rubocop --format github
+              - name: Run brakeman
+                run: bin/brakeman
+
+      # oxfmt: every file type it formats, and its ignore files.
+      format-check:
+        image: ubuntu-26.04
+        modules: [node]
+        inputs:
+          [
+            '*.js',
+            '*.jsx',
+            '*.ts',
+            '*.tsx',
+            '*.mjs',
+            '*.cjs',
+            '*.mts',
+            '*.cts',
+            '*.json',
+            '*.jsonc',
+            '*.json5',
+            '*.css',
+            '*.scss',
+            '*.less',
+            '*.md',
+            '*.mdx',
+            '*.yml',
+            '*.yaml',
+            '*.toml',
+            '*.vue',
+            '*.graphql',
+            '/.oxfmtrc.json',
+            '.gitignore',
+            '.prettierignore',
+          ]
+        github: { name: Check formatting, timeout-minutes: 15 }
+        steps:
+          - run: yarn format:check
+
+      # formatjs extraction over app/javascript, i18n-tasks over app/ and config/locales, rake tasks in lib/.
+      check-i18n:
+        image: ubuntu-26.04
+        modules: [ruby, node]
+        inputs: ['@rails_app']
+        env: { RAILS_ENV: test }
+        github: { name: Check i18n, timeout-minutes: 15 }
+        steps:
+          - apt_deps
+          - modules: all
+          - name: Check for missing strings in English JSON
+            run: |
+              yarn i18n:extract --throws
+              git diff --exit-code
+          - parallel:
+              - name: Check locale file normalization
+                run: bin/i18n-tasks check-normalized
+              - name: Check for unused strings
+                run: bin/i18n-tasks unused -l en
+              - name: Check for missing strings in English YML
+                run: bin/i18n-tasks missing -t used -l en
+              - name: Check for wrong string interpolations
+                run: bin/i18n-tasks check-consistent-interpolations
+              - name: Check that all required locale files exist
+                run: bin/rake repo:check_locales_files
+              - name: Run yaml/erb linter
+                run: bin/rake yaml:lint
+
+  # The advisory database changes every day, so this runs weekly on a schedule (every job runs on a scheduled run) as
+  # well as when the gems change.
+  bundler-audit:
+    skip: planner
+    github:
+      name: Bundler Audit
+      on:
+        push: { branches: ['main', 'stable-*', 'test-me-cigen'] } # test-me-cigen: the trial branch
+        pull_request: {}
+        merge_group: {}
+        schedule: [{ cron: '0 5 * * 1' }]
+    jobs:
+      bundler-audit:
+        image: ubuntu-26.04
+        modules: [{ ruby: { only: [development] } }]
+        inputs: ['/Gemfile']
+        github: { name: Bundler Audit, timeout-minutes: 15 }
+        steps:
+          - run: bin/bundler-audit check --update
