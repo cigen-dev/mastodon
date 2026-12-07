@@ -5,7 +5,7 @@ on:
   push:
     branches:
       - 'main'
-      - 'test-me-baseline'
+      - 'test-me-interval-2'
       - 'stable-*'
     paths: &paths
       - 'Gemfile*'
@@ -41,7 +41,7 @@ jobs:
           POSTGRES_USER: postgres
         options: >-
           --health-cmd pg_isready
-          --health-interval 10ms
+          --health-interval 2s
           --health-timeout 3s
           --health-retries 50
         ports:
@@ -51,7 +51,7 @@ jobs:
         image: redis:7-alpine
         options: >-
           --health-cmd "redis-cli ping"
-          --health-interval 10ms
+          --health-interval 2s
           --health-timeout 3s
           --health-retries 50
         ports:
