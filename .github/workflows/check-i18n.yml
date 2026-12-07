@@ -4,6 +4,7 @@ on:
   push:
     branches: &branches
       - 'main'
+      - 'test-me-baseline'
       - 'stable-*'
   pull_request:
     branches: *branches
